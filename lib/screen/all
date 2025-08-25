@@ -1,0 +1,617 @@
+// =============================
+// pubspec.yaml (add these deps)
+// =============================
+// dependencies:
+//   flutter:
+//     sdk: flutter
+//   http: ^1.2.2
+//   flutter_tts: ^3.8.3
+//   sqflite: ^2.3.3
+//   path: ^1.9.0
+//   provider: ^6.1.2
+
+// =============================
+// lib/main.dart
+// =============================
+import 'package:flutter/material.dart';
+import 'screens/home_screen.dart';
+import 'screens/history_screen.dart';
+import 'screens/liked_screen.dart';
+
+void main() {
+  WidgetsFlutterBinding.ensureInitialized();
+  runApp(const TranslateApp());
+}
+
+class TranslateApp extends StatelessWidget {
+  const TranslateApp({super.key});
+
+  @override
+  Widget build(BuildContext context) {
+    return MaterialApp(
+      debugShowCheckedModeBanner: false,
+      title: 'AI Translate (Gemini)',
+      theme: ThemeData(
+        colorScheme: ColorScheme.fromSeed(seedColor: Colors.indigo),
+        useMaterial3: true,
+      ),
+      routes: {
+        '/': (_) => const HomeScreen(),
+        HistoryScreen.routeName: (_) => const HistoryScreen(),
+        LikedScreen.routeName: (_) => const LikedScreen(),
+      },
+    );
+  }
+}
+
+// =============================
+// lib/data/translation_model.dart
+// =============================
+class TranslationModel {
+  final int? id;
+  final String fromLang;
+  final String toLang;
+  final String inputText;
+  final String translatedText;
+  bool isLiked;
+  final DateTime createdAt;
+
+  TranslationModel({
+    this.id,
+    required this.fromLang,
+    required this.toLang,
+    required this.inputText,
+    required this.translatedText,
+    this.isLiked = false,
+    DateTime? createdAt,
+  }) : createdAt = createdAt ?? DateTime.now();
+
+  Map<String, dynamic> toMap() => {
+        'id': id,
+        'fromLang': fromLang,
+        'toLang': toLang,
+        'inputText': inputText,
+        'translatedText': translatedText,
+        'isLiked': isLiked ? 1 : 0,
+        'createdAt': createdAt.millisecondsSinceEpoch,
+      };
+
+  factory TranslationModel.fromMap(Map<String, dynamic> map) => TranslationModel(
+        id: map['id'] as int?,
+        fromLang: map['fromLang'] as String,
+        toLang: map['toLang'] as String,
+        inputText: map['inputText'] as String,
+        translatedText: map['translatedText'] as String,
+        isLiked: (map['isLiked'] as int) == 1,
+        createdAt: DateTime.fromMillisecondsSinceEpoch(map['createdAt'] as int),
+      );
+}
+
+// =============================
+// lib/data/db_service.dart
+// =============================
+import 'package:path/path.dart';
+import 'package:sqflite/sqflite.dart';
+import 'translation_model.dart';
+
+class DBService {
+  static Database? _db;
+
+  static Future<Database> get database async {
+    if (_db != null) return _db!;
+    _db = await _initDB();
+    return _db!;
+  }
+
+  static Future<Database> _initDB() async {
+    final path = join(await getDatabasesPath(), 'translations.db');
+    return openDatabase(
+      path,
+      version: 1,
+      onCreate: (db, version) async {
+        await db.execute('''
+          CREATE TABLE translations(
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            fromLang TEXT,
+            toLang TEXT,
+            inputText TEXT,
+            translatedText TEXT,
+            isLiked INTEGER,
+            createdAt INTEGER
+          )
+        ''');
+      },
+    );
+  }
+
+  static Future<int> insert(TranslationModel model) async {
+    final db = await database;
+    return db.insert('translations', model.toMap(),
+        conflictAlgorithm: ConflictAlgorithm.replace);
+  }
+
+  static Future<List<TranslationModel>> getAll() async {
+    final db = await database;
+    final maps = await db.query('translations', orderBy: 'createdAt DESC');
+    return maps.map((e) => TranslationModel.fromMap(e)).toList();
+  }
+
+  static Future<List<TranslationModel>> getLiked() async {
+    final db = await database;
+    final maps = await db.query('translations',
+        where: 'isLiked = ?', whereArgs: [1], orderBy: 'createdAt DESC');
+    return maps.map((e) => TranslationModel.fromMap(e)).toList();
+  }
+
+  static Future<void> setLike(int id, bool isLiked) async {
+    final db = await database;
+    await db.update('translations', {'isLiked': isLiked ? 1 : 0},
+        where: 'id = ?', whereArgs: [id]);
+  }
+
+  static Future<void> deleteAll() async {
+    final db = await database;
+    await db.delete('translations');
+  }
+}
+
+// =============================
+// lib/services/gemini_service.dart
+// =============================
+import 'dart:convert';
+import 'package:http/http.dart' as http;
+
+class GeminiService {
+  final String apiKey;
+  GeminiService({required this.apiKey});
+
+  Future<String> translateText({
+    required String text,
+    required String fromLang,
+    required String toLang,
+  }) async {
+    final url = Uri.parse(
+        'https://generativelanguage.googleapis.com/v1beta/models/gemini-pro:generateContent?key=$apiKey');
+
+    final body = jsonEncode({
+      'contents': [
+        {
+          'parts': [
+            {
+              'text':
+                  'You are a professional translator. Translate the following text from "'$fromLang'" to "'$toLang'". Keep meaning, tone and formatting. Only return the translation, no extra commentary.\n\nTEXT:\n$text'
+            }
+          ]
+        }
+      ]
+    });
+
+    final res = await http.post(
+      url,
+      headers: {'Content-Type': 'application/json'},
+      body: body,
+    );
+
+    if (res.statusCode == 200) {
+      final data = jsonDecode(res.body) as Map<String, dynamic>;
+      final candidates = data['candidates'] as List<dynamic>?;
+      if (candidates != null && candidates.isNotEmpty) {
+        final content = candidates.first['content'];
+        final parts = content['parts'] as List<dynamic>;
+        return (parts.first['text'] as String).trim();
+      }
+      throw Exception('No translation returned');
+    } else {
+      throw Exception('Gemini error: ${res.statusCode} ${res.body}');
+    }
+  }
+}
+
+// =============================
+// lib/screens/home_screen.dart
+// =============================
+import 'package:flutter/material.dart';
+import 'package:flutter_tts/flutter_tts.dart';
+import '../services/gemini_service.dart';
+import '../data/db_service.dart';
+import '../data/translation_model.dart';
+import 'history_screen.dart';
+import 'liked_screen.dart';
+
+class HomeScreen extends StatefulWidget {
+  const HomeScreen({super.key});
+
+  @override
+  State<HomeScreen> createState() => _HomeScreenState();
+}
+
+class _HomeScreenState extends State<HomeScreen> {
+  final _inputController = TextEditingController();
+  final _fromLangController = TextEditingController(text: 'English');
+  final _toLangController = TextEditingController(text: 'Uzbek');
+  final _tts = FlutterTts();
+
+  String translatedText = '';
+  bool _loading = false;
+
+  late final GeminiService _gemini;
+
+  @override
+  void initState() {
+    super.initState();
+    _gemini = GeminiService(apiKey: 'YOUR_GEMINI_API_KEY'); // <-- Set API key
+    _tts.setSpeechRate(0.5);
+  }
+
+  Future<void> _translate() async {
+    final text = _inputController.text.trim();
+    if (text.isEmpty) return;
+    setState(() => _loading = true);
+    try {
+      final result = await _gemini.translateText(
+        text: text,
+        fromLang: _fromLangController.text.trim(),
+        toLang: _toLangController.text.trim(),
+      );
+      setState(() => translatedText = result);
+
+      await DBService.insert(TranslationModel(
+        fromLang: _fromLangController.text.trim(),
+        toLang: _toLangController.text.trim(),
+        inputText: text,
+        translatedText: result,
+      ));
+    } catch (e) {
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(content: Text('Translate error: $e')),
+        );
+      }
+    } finally {
+      if (mounted) setState(() => _loading = false);
+    }
+  }
+
+  Future<void> _speak() async {
+    if (translatedText.isEmpty) return;
+    await _tts.speak(translatedText);
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return Scaffold(
+      appBar: AppBar(
+        title: const Text('AI Translate (Gemini)'),
+        actions: [
+          IconButton(
+            tooltip: 'History',
+            icon: const Icon(Icons.history),
+            onPressed: () => Navigator.pushNamed(context, HistoryScreen.routeName),
+          ),
+          IconButton(
+            tooltip: 'Liked',
+            icon: const Icon(Icons.favorite),
+            onPressed: () => Navigator.pushNamed(context, LikedScreen.routeName),
+          ),
+        ],
+      ),
+      body: SingleChildScrollView(
+        padding: const EdgeInsets.all(16),
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.stretch,
+          children: [
+            Row(
+              children: [
+                Expanded(
+                  child: TextField(
+                    controller: _fromLangController,
+                    decoration: const InputDecoration(
+                      labelText: 'From Language',
+                      border: OutlineInputBorder(),
+                    ),
+                  ),
+                ),
+                const SizedBox(width: 8),
+                Expanded(
+                  child: TextField(
+                    controller: _toLangController,
+                    decoration: const InputDecoration(
+                      labelText: 'To Language',
+                      border: OutlineInputBorder(),
+                    ),
+                  ),
+                ),
+              ],
+            ),
+            const SizedBox(height: 12),
+            TextField(
+              controller: _inputController,
+              maxLines: 6,
+              decoration: const InputDecoration(
+                labelText: 'Enter text',
+                border: OutlineInputBorder(),
+              ),
+            ),
+            const SizedBox(height: 12),
+            ElevatedButton.icon(
+              onPressed: _loading ? null : _translate,
+              icon: _loading
+                  ? const SizedBox(
+                      width: 18, height: 18, child: CircularProgressIndicator(strokeWidth: 2))
+                  : const Icon(Icons.translate),
+              label: const Text('Translate'),
+            ),
+            const SizedBox(height: 18),
+            if (translatedText.isNotEmpty)
+              Card(
+                elevation: 0,
+                shape: RoundedRectangleBorder(
+                    borderRadius: BorderRadius.circular(12),
+                    side: const BorderSide(color: Colors.black12)),
+                child: Padding(
+                  padding: const EdgeInsets.all(12),
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      const Text('Result',
+                          style: TextStyle(fontSize: 16, fontWeight: FontWeight.w600)),
+                      const SizedBox(height: 8),
+                      SelectableText(
+                        translatedText,
+                        style: const TextStyle(fontSize: 18),
+                      ),
+                      const SizedBox(height: 8),
+                      Row(
+                        children: [
+                          IconButton(
+                            tooltip: 'Speak',
+                            icon: const Icon(Icons.volume_up),
+                            onPressed: _speak,
+                          ),
+                        ],
+                      ),
+                    ],
+                  ),
+                ),
+              ),
+          ],
+        ),
+      ),
+    );
+  }
+}
+
+// =============================
+// lib/screens/history_screen.dart
+// =============================
+import 'package:flutter/material.dart';
+import 'package:flutter_tts/flutter_tts.dart';
+import '../data/db_service.dart';
+import '../data/translation_model.dart';
+
+class HistoryScreen extends StatefulWidget {
+  static const routeName = '/history';
+  const HistoryScreen({super.key});
+
+  @override
+  State<HistoryScreen> createState() => _HistoryScreenState();
+}
+
+class _HistoryScreenState extends State<HistoryScreen> {
+  late Future<List<TranslationModel>> _future;
+  final _tts = FlutterTts();
+
+  @override
+  void initState() {
+    super.initState();
+    _reload();
+    _tts.setSpeechRate(0.5);
+  }
+
+  void _reload() {
+    _future = DBService.getAll();
+    setState(() {});
+  }
+
+  Future<void> _toggleLike(TranslationModel m) async {
+    await DBService.setLike(m.id!, !m.isLiked);
+    _reload();
+  }
+
+  Future<void> _speak(String text) async {
+    await _tts.speak(text);
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return Scaffold(
+      appBar: AppBar(
+        title: const Text('History'),
+        actions: [
+          IconButton(
+            tooltip: 'Clear All',
+            icon: const Icon(Icons.delete_sweep),
+            onPressed: () async {
+              final ok = await showDialog<bool>(
+                context: context,
+                builder: (_) => AlertDialog(
+                  title: const Text('Clear history?'),
+                  content: const Text('This will remove all saved translations.'),
+                  actions: [
+                    TextButton(onPressed: () => Navigator.pop(context, false), child: const Text('No')),
+                    FilledButton(onPressed: () => Navigator.pop(context, true), child: const Text('Yes')),
+                  ],
+                ),
+              );
+              if (ok == true) {
+                await DBService.deleteAll();
+                _reload();
+              }
+            },
+          ),
+        ],
+      ),
+      body: FutureBuilder<List<TranslationModel>>(
+        future: _future,
+        builder: (context, snapshot) {
+          if (!snapshot.hasData) {
+            return const Center(child: CircularProgressIndicator());
+          }
+          final items = snapshot.data!;
+          if (items.isEmpty) {
+            return const Center(child: Text('No history yet'));
+          }
+          return ListView.separated(
+            padding: const EdgeInsets.all(12),
+            itemCount: items.length,
+            separatorBuilder: (_, __) => const SizedBox(height: 8),
+            itemBuilder: (context, i) {
+              final m = items[i];
+              return Card(
+                child: Padding(
+                  padding: const EdgeInsets.all(12),
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      Text('${m.fromLang} → ${m.toLang}',
+                          style: const TextStyle(fontWeight: FontWeight.w600)),
+                      const SizedBox(height: 6),
+                      Text('Source:', style: TextStyle(color: Colors.grey[700])),
+                      SelectableText(m.inputText),
+                      const SizedBox(height: 6),
+                      Text('Translation:', style: TextStyle(color: Colors.grey[700])),
+                      SelectableText(m.translatedText,
+                          style: const TextStyle(fontSize: 16, fontWeight: FontWeight.w500)),
+                      Row(
+                        children: [
+                          IconButton(
+                            tooltip: 'Speak',
+                            onPressed: () => _speak(m.translatedText),
+                            icon: const Icon(Icons.volume_up),
+                          ),
+                          IconButton(
+                            tooltip: m.isLiked ? 'Unlike' : 'Like',
+                            onPressed: () => _toggleLike(m),
+                            icon: Icon(m.isLiked ? Icons.favorite : Icons.favorite_border),
+                          ),
+                          const Spacer(),
+                          IconButton(
+                            tooltip: 'Copy',
+                            icon: const Icon(Icons.copy),
+                            onPressed: () {
+                              Clipboard.setData(ClipboardData(text: m.translatedText));
+                              ScaffoldMessenger.of(context).showSnackBar(
+                                  const SnackBar(content: Text('Copied')));
+                            },
+                          ),
+                        ],
+                      )
+                    ],
+                  ),
+                ),
+              );
+            },
+          );
+        },
+      ),
+    );
+  }
+}
+
+// =============================
+// lib/screens/liked_screen.dart
+// =============================
+import 'package:flutter/material.dart';
+import 'package:flutter_tts/flutter_tts.dart';
+import '../data/db_service.dart';
+import '../data/translation_model.dart';
+
+class LikedScreen extends StatefulWidget {
+  static const routeName = '/liked';
+  const LikedScreen({super.key});
+
+  @override
+  State<LikedScreen> createState() => _LikedScreenState();
+}
+
+class _LikedScreenState extends State<LikedScreen> {
+  late Future<List<TranslationModel>> _future;
+  final _tts = FlutterTts();
+
+  @override
+  void initState() {
+    super.initState();
+    _reload();
+    _tts.setSpeechRate(0.5);
+  }
+
+  void _reload() {
+    _future = DBService.getLiked();
+    setState(() {});
+  }
+
+  Future<void> _unlike(TranslationModel m) async {
+    await DBService.setLike(m.id!, false);
+    _reload();
+  }
+
+  Future<void> _speak(String text) async {
+    await _tts.speak(text);
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return Scaffold(
+      appBar: AppBar(title: const Text('Liked')),
+      body: FutureBuilder<List<TranslationModel>>(
+        future: _future,
+        builder: (context, snapshot) {
+          if (!snapshot.hasData) {
+            return const Center(child: CircularProgressIndicator());
+          }
+          final items = snapshot.data!;
+          if (items.isEmpty) {
+            return const Center(child: Text('No liked translations yet'));
+          }
+          return ListView.separated(
+            padding: const EdgeInsets.all(12),
+            itemCount: items.length,
+            separatorBuilder: (_, __) => const SizedBox(height: 8),
+            itemBuilder: (context, i) {
+              final m = items[i];
+              return Card(
+                child: Padding(
+                  padding: const EdgeInsets.all(12),
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      Text('${m.fromLang} → ${m.toLang}',
+                          style: const TextStyle(fontWeight: FontWeight.w600)),
+                      const SizedBox(height: 6),
+                      SelectableText(m.translatedText,
+                          style: const TextStyle(fontSize: 16, fontWeight: FontWeight.w500)),
+                      Row(
+                        children: [
+                          IconButton(
+                            tooltip: 'Speak',
+                            onPressed: () => _speak(m.translatedText),
+                            icon: const Icon(Icons.volume_up),
+                          ),
+                          IconButton(
+                            tooltip: 'Remove from Liked',
+                            onPressed: () => _unlike(m),
+                            icon: const Icon(Icons.favorite),
+                          ),
+                        ],
+                      )
+                    ],
+                  ),
+                ),
+              );
+            },
+          );
+        },
+      ),
+    );
+  }
+}

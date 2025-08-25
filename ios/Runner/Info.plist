@@ -45,5 +45,9 @@
 	<true/>
 	<key>UIApplicationSupportsIndirectInputEvents</key>
 	<true/>
+	<key>NSSpeechRecognitionUsageDescription</key>
+	<string>We need speech recognition to pronounce translated text</string>
+	<key>NSMicrophoneUsageDescription</key>
+	<string>Microphone access is required for speech output</string>
 </dict>
 </plist>
